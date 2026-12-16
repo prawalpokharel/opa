@@ -7592,7 +7592,7 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 			wantQueries: []string{`not input.role = "g" with input.k as 1; _ = input.role`},
 		},
 		{
-			note:  "known issue: negation: binding plugged into a with that mocks the bound ref",
+			note:  "negation: binding is not plugged into a with that mocks the bound ref",
 			query: "data.test.p = true",
 			modules: []string{`
 				package test
@@ -7602,11 +7602,10 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					not role == "g" with input.role as "g"
 				}
 			`},
-			// FIXME: residual semantics is different: copy-propagation brings in input.role which applies the 'with', where the original didn't
-			wantQueries: []string{`not input.role = "g" with input.role as "g"; _ = input.role`},
+			wantQueries: []string{`not role1 = "g" with input.role as "g"; role1 = input.role`},
 		},
 		{
-			note:  "known issue: binding plugged into a with that mocks the bound ref",
+			note:  "binding is not plugged into a with that mocks the bound ref",
 			query: "data.test.p = true",
 			modules: []string{`
 				package test
@@ -7616,11 +7615,10 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					role == "g" with input.role as "x"
 				}
 			`},
-			// FIXME: residual semantics is different: copy-propagation brings in input.role which applies the 'with', where the original didn't
-			wantQueries: []string{`input.role = "g" with input.role as "x"`},
+			wantQueries: []string{`role1 = "g" with input.role as "x"; role1 = input.role`},
 		},
 		{
-			note:          "known issue: negation: binding plugged into a with that mocks a ref also used in the expression",
+			note:          "negation: binding is not plugged into a with that mocks a ref also used in the expression",
 			legacyNotOnly: true,
 			query:         "data.test.p = true",
 			modules: []string{`
@@ -7631,8 +7629,7 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					not role == input.role with input.role as "g"
 				}
 			`},
-			// FIXME: residual semantics is different: copy-propagation brings in input.role which applies the 'with', where the original didn't
-			wantQueries: []string{`not input.role = input.role with input.role as "g"; _ = input.role`},
+			wantQueries: []string{`not role1 = input.role with input.role as "g"; role1 = input.role`},
 		},
 		{
 			note:  "negation: explicit presence check is kept",
@@ -8599,6 +8596,24 @@ func TestTopDownPartialEvalNegationRoundTrip(t *testing.T) {
 				p if {
 					role := input.role
 					not role == "guest" with input.k as 1
+				}`,
+			inputs: roleInputs,
+		},
+		{
+			note: "with modifier that mocks the bound ref",
+			module: `package test
+				p if {
+					role := input.role
+					not role == "guest" with input.role as "guest"
+				}`,
+			inputs: roleInputs,
+		},
+		{
+			note: "with modifier that mocks the bound ref, no negation",
+			module: `package test
+				p if {
+					role := input.role
+					role == "guest" with input.role as "admin"
 				}`,
 			inputs: roleInputs,
 		},

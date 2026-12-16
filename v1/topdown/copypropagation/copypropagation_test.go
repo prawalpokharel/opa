@@ -225,6 +225,127 @@ func TestApplyOuterVarInNestedNotBody(t *testing.T) {
 	}
 }
 
+// A with modifier replaces its target for the expression it is on. A value read
+// before that expression must not be plugged into it if the modifier could give
+// it another value there: it would then be read under the modifier.
+func TestApplyBindingUsedUnderWith(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		note  string
+		query string
+		want  string
+	}{
+		{
+			note:  "ref is the target: kept as a variable",
+			query: `role = input.role; role = "g" with input.role as "x"`,
+			want:  `role = "g" with input.role as "x"; role = input.role`,
+		},
+		{
+			note:  "ref below the target: kept as a variable",
+			query: `role = input.role; role = "g" with input as {"role": "x"}`,
+			want:  `role = "g" with input as {"role": "x"}; role = input.role`,
+		},
+		{
+			note:  "ref above the target: kept as a variable",
+			query: `user = input.user; user.role = "g" with input.user.role as "x"`,
+			want:  `user.role = "g" with input.user.role as "x"; user = input.user`,
+		},
+		{
+			note:  "ref with a variable where the target differs: kept as a variable",
+			query: `role = input.users[i].role; role = "g" with input.users[0].role as "x"`,
+			want:  `role = "g" with input.users[0].role as "x"; role = input.users[i].role`,
+		},
+		{
+			note:  "negation: kept as a variable",
+			query: `role = input.role; not role = "g" with input.role as "g"`,
+			want:  `not role = "g" with input.role as "g"; role = input.role`,
+		},
+		{
+			note:  "comprehension: kept as a variable",
+			query: `role = input.role; count([1 | role = "g" with input.role as "x"], 1)`,
+			want:  `count([1 | role = "g" with input.role as "x"], 1); role = input.role`,
+		},
+		{
+			note:  "also used without the modifier: plugged there only",
+			query: `role = input.role; role != "a"; role = "g" with input.role as "x"`,
+			want:  `input.role != "a"; role = "g" with input.role as "x"; role = input.role`,
+		},
+		{
+			note:  "ref into data: may be a virtual document, kept as a variable",
+			query: `x = data.foo; x = "g" with input.k as 1`,
+			want:  `x = "g" with input.k as 1; x = data.foo`,
+		},
+		{
+			note:  "ref into data inside a ref into input: kept as a variable",
+			query: `x = input.a[data.i][input.j]; x = "g" with input.k as 1`,
+			want:  `x = "g" with input.k as 1; x = input.a[data.i][input.j]`,
+		},
+		{
+			note:  "call: kept as a variable",
+			query: `z = lower(input.role); z = "g" with input.k as 1`,
+			want:  `z = "g" with input.k as 1; z = lower(input.role)`,
+		},
+		{
+			note:  "ref the target doesn't cover: plugged",
+			query: `role = input.role; role = "g" with input.k as 1`,
+			want:  `input.role = "g" with input.k as 1`,
+		},
+		{
+			note:  "ref into input, target in data: plugged",
+			query: `role = input.role; role = "g" with data.foo as 1`,
+			want:  `input.role = "g" with data.foo as 1`,
+		},
+		{
+			note:  "value of the modifier: read outside of it, plugged",
+			query: `x = input.x; data.foo = 1 with input as x`,
+			want:  `data.foo = 1 with input as input.x`,
+		},
+		{
+			note:  "ref with a ref as key where the target differs: kept as a variable",
+			query: `x = input[input.k]; x = 5 with input.q as 1`,
+			want:  `x = 5 with input.q as 1; x = input[input.k]`,
+		},
+		{
+			note:  "ref with a number where the target has a string: kept as a variable",
+			query: `x = input.a[0]; x = 10 with input.a.b as 1`,
+			want:  `x = 10 with input.a.b as 1; x = input.a[0]`,
+		},
+		{
+			note:  "target with a number, which raises an error if it is not an index: kept as a variable",
+			query: `x = input.b; x = 10 with input.a[0] as 10`,
+			want:  `x = 10 with input.a[0] as 10; x = input.b`,
+		},
+		{
+			note:  "bound after the modifier: binding kept",
+			query: `x = input.foo with input.role as "x"; x = input.role`,
+			want:  `x = input.foo with input.role as "x"; x = input.role`,
+		},
+		{
+			note:  "ref is only the target: binding kept",
+			query: `_ = input.role; data.test.g with input.role as "x"`,
+			want:  `data.test.g with input.role as "x"; _ = input.role`,
+		},
+		{
+			note:  "ref is read under the modifier that replaces it: binding kept",
+			query: `_ = input.role; input.role = "x" with input.role as "x"`,
+			want:  `input.role = "x" with input.role as "x"; _ = input.role`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.note, func(t *testing.T) {
+			t.Parallel()
+
+			got := apply(t, tc.query, nil, ast.ParserOptions{})
+			want := ast.MustParseBody(tc.want)
+			if got.String() != want.String() {
+				t.Errorf("expected:\n%v\ngot:\n%v", want, got)
+			}
+		})
+	}
+}
+
 func apply(t *testing.T, query string, livevars []string, popts ast.ParserOptions) ast.Body {
 	t.Helper()
 

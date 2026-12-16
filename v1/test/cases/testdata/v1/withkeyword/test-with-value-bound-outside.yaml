@@ -1,0 +1,144 @@
+---
+cases:
+  - note: "withkeyword/value bound outside: input replaced"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	role = input.role
+        	f(role) with input as {"foo": "bar"}
+        }
+
+        f(r) if r == input.foo
+    input_term: '{"role": "bar"}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: call"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	role = lower(input.role)
+        	f(role) with input as {"foo": "bar"}
+        }
+
+        f(r) if r == input.foo
+    input_term: '{"role": "BAR"}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: virtual document"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	role = q
+        	f(role) with input as {"foo": "bar"}
+        }
+
+        default q := "none"
+
+        q := input.role
+
+        f(r) if r == input.foo
+    input_term: '{"role": "bar"}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: target is another key"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	role = input.role
+        	f(role) with input.foo as "bar"
+        }
+
+        f(r) if r == input.foo
+    input_term: '{"role": "bar"}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: key is a ref the target replaces"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	x = input[input.k]
+        	x == 5 with input.q as 1
+        }
+    input_term: '{"k": "q", "q": 5}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: array element, target is a key of the array"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	x = input.a[0]
+        	f(x) with input.a.b as 1
+        }
+
+        f(x) if x == 10
+    input_term: '{"a": [10, 20]}'
+    want_result:
+      - x: true
+  - note: "withkeyword/value bound outside: undefined, target is an array element"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	x = input.b
+        	x == 10 with input.a[0] as 10
+        }
+    input_term: '{}'
+    want_result: []
+  - note: "withkeyword/value bound outside: bound after the modifier"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	x = input.foo with input.role as "x"
+        	x = input.role
+        }
+    input_term: '{"foo": 1}'
+    want_result: []
+  - note: "withkeyword/value bound outside: undefined, only the target refers to it"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	_ = input.role
+        	g with input.role as "x"
+        }
+
+        g if input.role == "x"
+    input_term: '{}'
+    want_result: []
+  - note: "withkeyword/value bound outside: undefined, read under the modifier that replaces it"
+    query: data.test.p = x
+    modules:
+      - |
+        package test
+
+        p if {
+        	_ = input.role
+        	input.role == "x" with input.role as "x"
+        }
+    input_term: '{}'
+    want_result: []

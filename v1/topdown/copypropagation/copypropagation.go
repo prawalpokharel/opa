@@ -194,6 +194,10 @@ func (p *CopyPropagator) Apply(query ast.Body) ast.Body {
 	// * If an expr is killed that provided safety to vars which are not
 	//   otherwise being made safe by the current result.
 	//
+	// * If an expr is killed but its var remains in the result: its binding
+	//   was not plugged into an expr with a with modifier, or that expr came
+	//   before the one that was killed.
+	//
 	// For any of these cases we re-add the removed equality expression
 	// to the current result.
 
@@ -203,6 +207,7 @@ func (p *CopyPropagator) Apply(query ast.Body) ast.Body {
 	safe.Update(p.livevars)
 	safe.Update(ast.OutputVarsFromBody(p.compiler, result, safe))
 	unsafe := result.Vars(ast.SafetyCheckVisitorParamsWithArity(p.compiler.GetArity)).Diff(safe)
+	remaining := result.Vars(ast.VarVisitorParams{})
 
 	// Calls and longer refs first: a re-added call already requires the refs it
 	// contains to be defined, which makes their own bindings redundant.
@@ -236,14 +241,17 @@ func (p *CopyPropagator) Apply(query ast.Body) ast.Body {
 		// required explicitly.
 		positive, negated := usedIn(b.v, result)
 
-		if !providesSafety && !safevarRef && !positive && negated {
+		k, _ := b.k.(ast.Var)
+		retain := providesSafety || remaining.Contains(k)
+
+		if !retain && !safevarRef && !positive && negated {
 			// The bound var has no other use in the result than being negated: only
 			// require the value to be defined, without binding a named var.
 			result.Append(ast.Equality.Expr(p.wildcard(), ast.NewTerm(b.v)))
 			continue
 		}
 
-		if providesSafety || (!safevarRef && !positive) {
+		if retain || (!safevarRef && !positive) {
 			// For a placeholder key, emit the bare ref rather than `__localcp0__ =
 			// input.project`: both only require the ref to be defined, but the
 			// equality leaks the internal var into results (#6378).
@@ -275,22 +283,49 @@ func (p *CopyPropagator) Apply(query ast.Body) ast.Body {
 // removes as many variables as possible.
 func (*CopyPropagator) plugBindings(pctx *plugContext, expr *ast.Expr) *ast.Expr {
 
-	xform := bindingPlugTransform{
-		pctx: pctx,
-	}
-
 	// Deep copy the expression as it may be mutated during the transform and
 	// the caller running copy propagation may have references to the
 	// expression. Note, the transform does not contain any error paths and
 	// should never return a non-expression value for the root so consider
 	// errors unreachable.
-	x, err := ast.Transform(xform, expr.Copy())
+	expr = expr.Copy()
+
+	// The with modifiers are plugged apart from the rest of the expression.
+	// The terms of the expression are evaluated with the targets replaced, so
+	// a binding made outside of it must not be plugged there if a target could
+	// change its value. The values of the modifiers are read outside of the
+	// scope they open, like the binding was, and can be plugged.
+	with := expr.With
+	terms := pctx.under(withTargets(expr))
+	expr.With = nil
+
+	x, err := ast.Transform(bindingPlugTransform{pctx: terms}, expr)
 
 	expr, ok := x.(*ast.Expr)
 	if !ok || err != nil {
 		panic("unreachable")
 	}
+
+	for i, w := range with {
+		value := pctx.under(withTargets(w.Value))
+		x, err := ast.Transform(bindingPlugTransform{pctx: value}, w)
+		if with[i], ok = x.(*ast.With); !ok || err != nil {
+			panic("unreachable")
+		}
+	}
+	expr.With = with
+
 	return expr
+}
+
+// withTargets returns the targets of all with modifiers in x.
+func withTargets(x any) []*ast.Term {
+	var targets []*ast.Term
+	ast.WalkWiths(x, func(w *ast.With) bool {
+		targets = append(targets, w.Target)
+		return false
+	})
+	return targets
 }
 
 type bindingPlugTransform struct {
@@ -336,6 +371,9 @@ func (bindingPlugTransform) plugBindingsVar(pctx *plugContext, v ast.Var) ast.Va
 	if ast.NewTerm(b).Vars().Contains(v) {
 		return result
 	}
+	if mocked(pctx.targets, b) {
+		return result
+	}
 
 	// Copied: Transform goes on to rewrite what this returns in place, and b
 	// is shared with the bindings, which can hold terms of the compiled modules.
@@ -354,7 +392,9 @@ func (bindingPlugTransform) plugBindingsRef(pctx *plugContext, v ast.Ref) ast.Re
 	// Refs require special handling. If the head of the ref was killed, then
 	// the rest of the ref must be concatenated with the new base.
 	if b := pctx.removedEqs.Get(v[0].Value); b != nil {
-		if !pctx.negated || b.IsGround() {
+		switch {
+		case mocked(pctx.targets, b):
+		case !pctx.negated || b.IsGround():
 			var base ast.Ref
 			switch x := b.(type) {
 			case ast.Ref:
@@ -482,6 +522,70 @@ type plugContext struct {
 	headvars   ast.VarSet
 	negvars    ast.VarSet
 	negated    bool
+	targets    []*ast.Term // targets of the with modifiers that the terms being plugged are in the scope of
+}
+
+// under returns a copy of pctx for plugging terms in the scope of with
+// modifiers on the targets.
+func (pctx *plugContext) under(targets []*ast.Term) *plugContext {
+	cpy := *pctx
+	cpy.targets = targets
+	return &cpy
+}
+
+// mocked reports whether b could have another value in the scope of with
+// modifiers on the targets than where it was bound, in which case it can't be
+// plugged there.
+// A ref does if a target replaces it, or a part of it. A ref into data can also
+// be to a virtual document, and a call can be to a function, that reads what a
+// target replaces: both are taken to do so under any with modifier.
+func mocked(targets []*ast.Term, b ast.Value) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	found := false
+	ast.NewGenericVisitor(func(x any) bool {
+		switch x := x.(type) {
+		case ast.Call:
+			found = true
+		case ast.Ref:
+			found = found || x.HasPrefix(ast.DefaultRootRef) || slices.ContainsFunc(targets, func(target *ast.Term) bool {
+				ref, ok := target.Value.(ast.Ref)
+				return ok && overlaps(x, ref)
+			})
+		}
+		return found
+	}).Walk(b)
+	return found
+}
+
+// overlaps reports whether a with modifier on target can change what ref
+// refers to. It can't if they part at two different strings. A string and a
+// number don't tell them apart, as a target replaces a document that its key
+// can't index into, and neither does a key that is not a constant, such as a
+// var or another ref. A target with a number is taken to change any ref into
+// the same document: reading from it raises an error, if the number is not an
+// index into an array.
+func overlaps(ref, target ast.Ref) bool {
+	if !ref[0].Equal(target[0]) {
+		return false
+	}
+	if slices.ContainsFunc(target[1:], func(k *ast.Term) bool {
+		_, ok := k.Value.(ast.Number)
+		return ok
+	}) {
+		return true
+	}
+	for i := 1; i < min(len(ref), len(target)); i++ {
+		a, b := ref[i].Value, target[i].Value
+		if !ast.IsConstant(a) || !ast.IsConstant(b) || a.Compare(b) == 0 {
+			continue
+		}
+		_, sa := a.(ast.String)
+		_, sb := b.(ast.String)
+		return !(sa && sb)
+	}
+	return true
 }
 
 type binding struct {
@@ -497,6 +601,13 @@ func usedIn(value ast.Value, x any) (positive, negated bool) {
 	vis = ast.NewGenericVisitor(func(x any) bool {
 		switch x := x.(type) {
 		case *ast.Expr:
+			if mocked(withTargets(x), value) {
+				// The terms read what the targets replace, which is not the value.
+				for _, w := range x.With {
+					vis.Walk(w)
+				}
+				return true
+			}
 			if x.IsNegated() {
 				// Walk the expression here, as the visitor has no post-visit hook.
 				negDepth++
@@ -513,6 +624,9 @@ func usedIn(value ast.Value, x any) (positive, negated bool) {
 				negDepth--
 				return true
 			}
+		case *ast.With: // the target is replaced, not read
+			vis.Walk(x.Value)
+			return true
 		case *ast.Every: // skip body
 			vis.Walk(x.Key)
 			vis.Walk(x.Value)
